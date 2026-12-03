@@ -28,7 +28,6 @@ import { MasterPelangganView } from './components/MasterPelangganView';
 import { MasterSupplierView } from './components/MasterSupplierView';
 import { PengeluaranView } from './components/PengeluaranView';
 import { PengaturanView } from './components/PengaturanView';
-import { SqlScriptModal, SqlScriptTab } from './components/SqlScriptModal';
 import { LoginView } from './components/LoginView';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { api, DbStatusResponse, NO_INTERNET_MESSAGE, setAuthToken, getAuthToken } from './services/api';
@@ -38,8 +37,6 @@ export default function App() {
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState<boolean>(false);
-  const [isSqlModalOpen, setIsSqlModalOpen] = useState<boolean>(false);
-  const [sqlModalInitialTab, setSqlModalInitialTab] = useState<SqlScriptTab>('auth');
   const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
     try {
       return localStorage.getItem('tb_material_theme') === 'dark';
@@ -189,11 +186,6 @@ export default function App() {
     setIsLoadingInitial(false);
   }, [clearAllData]);
 
-  const openSqlModal = useCallback((tab: SqlScriptTab) => {
-    setSqlModalInitialTab(tab);
-    setIsSqlModalOpen(true);
-  }, []);
-
   useEffect(() => {
     clearLegacyDataCaches();
   }, []);
@@ -263,15 +255,8 @@ export default function App() {
       <>
         <LoginView
           onAuthSuccess={handleAuthSuccess}
-          onOpenAuthSqlModal={() => openSqlModal('auth')}
           sessionNotice={sessionNotice}
         />
-        {isSqlModalOpen && (
-          <SqlScriptModal
-            initialTab={sqlModalInitialTab}
-            onClose={() => setIsSqlModalOpen(false)}
-          />
-        )}
         <OfflineIndicator />
       </>
     );
@@ -287,11 +272,11 @@ export default function App() {
         isDarkMode={isDarkMode}
         setIsDarkMode={setIsDarkMode}
         lowStockCount={lowStockCount}
-        onOpenSqlModal={() => openSqlModal('full')}
         dbStatus={dbStatus}
         onRefreshData={loadAllData}
         storeSettings={storeSettings}
         currentUser={currentUser}
+        onUserUpdated={setCurrentUser}
         onLogout={handleLogout}
         isMobileSidebarOpen={isMobileSidebarOpen}
         onToggleMobileSidebar={() => setIsMobileSidebarOpen((prev) => !prev)}
@@ -453,20 +438,14 @@ export default function App() {
                   setProductUnits={setProductUnits}
                   expenseCategories={expenseCategories}
                   setExpenseCategories={setExpenseCategories}
+                  currentUser={currentUser}
+                  onDataRestored={loadAllData}
                 />
               )}
             </>
           )}
         </main>
       </div>
-
-      {/* MySQL Script Modal */}
-      {isSqlModalOpen && (
-        <SqlScriptModal
-          initialTab={sqlModalInitialTab}
-          onClose={() => setIsSqlModalOpen(false)}
-        />
-      )}
 
       <OfflineIndicator />
     </div>

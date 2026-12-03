@@ -14,11 +14,13 @@ import {
   Loader2,
   Power,
   Search,
+  Database,
 } from 'lucide-react';
-import { StoreSettings, MasterOptionItem } from '../types';
+import { StoreSettings, MasterOptionItem, AuthUser } from '../types';
 import { api } from '../services/api';
 import { notifyDataChanged } from '../services/storage';
 import { NumericInput } from './NumericInput';
+import { DatabaseToolsSection } from './DatabaseToolsSection';
 
 interface PengaturanViewProps {
   storeSettings: StoreSettings | null;
@@ -29,6 +31,8 @@ interface PengaturanViewProps {
   setProductUnits: (items: MasterOptionItem[]) => void;
   expenseCategories: MasterOptionItem[];
   setExpenseCategories: (items: MasterOptionItem[]) => void;
+  currentUser: AuthUser | null;
+  onDataRestored: () => Promise<boolean>;
 }
 
 const EMPTY_SETTINGS: StoreSettings = {
@@ -590,8 +594,10 @@ export const PengaturanView: React.FC<PengaturanViewProps> = ({
   setProductUnits,
   expenseCategories,
   setExpenseCategories,
+  currentUser,
+  onDataRestored,
 }) => {
-  const [subTab, setSubTab] = useState<'store' | 'categories' | 'units' | 'expenses'>('store');
+  const [subTab, setSubTab] = useState<'store' | 'categories' | 'units' | 'expenses' | 'database'>('store');
   const [form, setForm] = useState<StoreSettings>(storeSettings || EMPTY_SETTINGS);
   const [isSaving, setIsSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
@@ -646,6 +652,7 @@ export const PengaturanView: React.FC<PengaturanViewProps> = ({
             { id: 'categories', label: 'Kategori Barang', count: productCategories.length },
             { id: 'units', label: 'Satuan', count: productUnits.length },
             { id: 'expenses', label: 'Kategori Pengeluaran', count: expenseCategories.length },
+            { id: 'database', label: 'Backup, Restore & Excel', count: null },
           ].map((tab) => (
             <button
               key={tab.id}
@@ -653,10 +660,13 @@ export const PengaturanView: React.FC<PengaturanViewProps> = ({
               onClick={() => setSubTab(tab.id as any)}
               className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all ${
                 subTab === tab.id
-                  ? 'bg-amber-600 text-white shadow-xs'
+                  ? tab.id === 'database'
+                    ? 'bg-emerald-600 text-white shadow-xs'
+                    : 'bg-amber-600 text-white shadow-xs'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
+              {tab.id === 'database' && <Database className="w-3.5 h-3.5" />}
               <span>{tab.label}</span>
               {tab.count !== null && (
                 <span
@@ -864,6 +874,13 @@ export const PengaturanView: React.FC<PengaturanViewProps> = ({
           onCreate={api.createExpenseCategory}
           onUpdate={api.updateExpenseCategory}
           onDelete={api.deleteExpenseCategory}
+        />
+      )}
+
+      {subTab === 'database' && (
+        <DatabaseToolsSection
+          currentUser={currentUser}
+          onDataRestored={onDataRestored}
         />
       )}
     </div>

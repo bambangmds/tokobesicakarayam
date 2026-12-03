@@ -1,19 +1,24 @@
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { 
   Sun, 
   Moon, 
   ShoppingCart, 
   AlertTriangle,
   Store,
-  Database,
   RefreshCw,
   CheckCircle2,
   LogOut,
   Menu,
-  X
+  X,
+  Camera,
+  Upload,
+  Trash2,
+  Loader2,
+  AlertCircle
 } from 'lucide-react';
 import { ActiveTab, AuthUser, StoreSettings } from '../types';
-import { DbStatusResponse } from '../services/api';
+import { api, DbStatusResponse } from '../services/api';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface HeaderProps {
@@ -22,14 +27,54 @@ interface HeaderProps {
   isDarkMode: boolean;
   setIsDarkMode: (val: boolean) => void;
   lowStockCount: number;
-  onOpenSqlModal?: () => void;
   dbStatus?: DbStatusResponse | null;
   onRefreshData?: () => Promise<boolean> | boolean | void;
   storeSettings?: StoreSettings | null;
   currentUser?: AuthUser | null;
+  onUserUpdated?: (user: AuthUser) => void;
   onLogout?: () => void;
   isMobileSidebarOpen?: boolean;
   onToggleMobileSidebar?: () => void;
+}
+
+function getUserInitials(name?: string): string {
+  if (!name) return 'U';
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+}
+
+function compressAvatarImage(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Gagal membaca file gambar.'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('File bukan gambar yang valid.'));
+      img.onload = () => {
+        const size = 256;
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          reject(new Error('Browser tidak mendukung pemrosesan gambar.'));
+          return;
+        }
+        // Center-crop to square
+        const minDim = Math.min(img.width, img.height);
+        const sx = (img.width - minDim) / 2;
+        const sy = (img.height - minDim) / 2;
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, size, size);
+        ctx.drawImage(img, sx, sy, minDim, minDim, 0, 0, size, size);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+        resolve(dataUrl);
+      };
+      img.src = String(reader.result || '');
+    };
+    reader.readAsDataURL(file);
+  });
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -38,17 +83,85 @@ export const Header: React.FC<HeaderProps> = ({
   isDarkMode,
   setIsDarkMode,
   lowStockCount,
-  onOpenSqlModal,
   dbStatus,
   onRefreshData,
   storeSettings,
   currentUser,
+  onUserUpdated,
   onLogout,
   isMobileSidebarOpen = false,
   onToggleMobileSidebar,
 }) => {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [refreshSuccess, setRefreshSuccess] = useState(false);
+  const [isAvatarModalOpen, setIsAvatarModalOpen] = useState(false);
+  const [pendingAvatar, setPendingAvatar] = useState<string | null>(null);
+  const [hasAvatarChanged, setHasAvatarChanged] = useState(false);
+  const [isSavingAvatar, setIsSavingAvatar] = useState(false);
+  const [avatarError, setAvatarError] = useState('');
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const openAvatarModal = () => {
+    setPendingAvatar(currentUser?.avatarUrl || null);
+    setHasAvatarChanged(false);
+    setAvatarError('');
+    setIsAvatarModalOpen(true);
+  };
+
+  const handleAvatarFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      setAvatarError('Pilih file gambar (JPG, PNG, atau WebP).');
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      setAvatarError('Ukuran file maksimal 10 MB.');
+      return;
+    }
+    setAvatarError('');
+    try {
+      const compressed = await compressAvatarImage(file);
+      setPendingAvatar(compressed);
+      setHasAvatarChanged(true);
+    } catch (err: any) {
+      setAvatarError(err?.message || 'Gagal memproses gambar.');
+    }
+  };
+
+  const handleSaveAvatar = async () => {
+    if (!currentUser || isSavingAvatar) return;
+    setIsSavingAvatar(true);
+    setAvatarError('');
+    try {
+      const updatedUser = await api.updateUserAvatar(pendingAvatar);
+      onUserUpdated?.(updatedUser);
+      setIsAvatarModalOpen(false);
+      setHasAvatarChanged(false);
+    } catch (err: any) {
+      setAvatarError(err?.message || 'Gagal menyimpan foto profil.');
+    } finally {
+      setIsSavingAvatar(false);
+    }
+  };
+
+  const handleRemoveAvatar = async () => {
+    if (!currentUser || isSavingAvatar) return;
+    setIsSavingAvatar(true);
+    setAvatarError('');
+    try {
+      const updatedUser = await api.updateUserAvatar(null);
+      onUserUpdated?.(updatedUser);
+      setPendingAvatar(null);
+      setHasAvatarChanged(false);
+      setIsAvatarModalOpen(false);
+    } catch (err: any) {
+      setAvatarError(err?.message || 'Gagal menghapus foto profil.');
+    } finally {
+      setIsSavingAvatar(false);
+    }
+  };
 
   const roleLabelMap: Record<string, string> = {
     owner: 'Owner',
@@ -146,16 +259,6 @@ export const Header: React.FC<HeaderProps> = ({
             <span className="font-bold">{lowStockCount} stok menipis</span>
           </button>
         )}
-
-        {onOpenSqlModal && (
-          <button
-            onClick={onOpenSqlModal}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-200 transition-all font-mono font-semibold"
-          >
-            <Database className="w-4 h-4 text-amber-600" />
-            <span>Script SQL</span>
-          </button>
-        )}
       </div>
 
       {/* Zone 3: Single Primary Action & Controls */}
@@ -200,14 +303,43 @@ export const Header: React.FC<HeaderProps> = ({
 
         {currentUser && (
           <div className="flex items-center gap-2.5 pl-2 ml-1 border-l border-slate-300 dark:border-slate-700">
-            <div className="hidden md:flex flex-col items-end leading-tight max-w-[140px]">
-              <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate max-w-full">
+            {/* Uploadable User Avatar Photo next to User Label */}
+            <button
+              type="button"
+              onClick={openAvatarModal}
+              title="Klik untuk ganti / upload foto profil"
+              aria-label="Ganti foto profil"
+              className="group relative w-9 h-9 rounded-full overflow-hidden border-2 border-amber-500/70 dark:border-amber-400/70 bg-gradient-to-tr from-slate-800 to-slate-700 text-amber-300 flex items-center justify-center shrink-0 shadow-xs hover:ring-2 hover:ring-amber-400/50 transition-all cursor-pointer"
+            >
+              {currentUser.avatarUrl ? (
+                <img
+                  src={currentUser.avatarUrl}
+                  alt={currentUser.fullName}
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <span className="text-xs font-extrabold tracking-tight">
+                  {getUserInitials(currentUser.fullName)}
+                </span>
+              )}
+              <span className="absolute inset-0 bg-slate-950/55 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
+                <Camera className="w-3.5 h-3.5 text-white" />
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={openAvatarModal}
+              title="Klik untuk ganti / upload foto profil"
+              className="hidden md:flex flex-col items-start leading-tight max-w-[140px] text-left cursor-pointer group"
+            >
+              <span className="text-xs font-bold text-slate-900 dark:text-slate-100 group-hover:text-amber-700 dark:group-hover:text-amber-300 truncate max-w-full transition-colors">
                 {currentUser.fullName}
               </span>
               <span className="text-[11px] text-slate-600 dark:text-slate-400 truncate max-w-full">
                 {roleLabelMap[currentUser.role] || currentUser.role} · @{currentUser.username}
               </span>
-            </div>
+            </button>
 
             {onLogout && (
               <button
@@ -223,6 +355,135 @@ export const Header: React.FC<HeaderProps> = ({
           </div>
         )}
       </div>
+
+      {/* Modal Upload / Ganti Foto Profil User */}
+      {isAvatarModalOpen &&
+        currentUser &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-xs p-4"
+            onClick={() => !isSavingAvatar && setIsAvatarModalOpen(false)}
+          >
+            <div
+              className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 p-5 shadow-2xl space-y-4"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                    Foto Profil Pengguna
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {currentUser.fullName} · @{currentUser.username}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={isSavingAvatar}
+                  onClick={() => setIsAvatarModalOpen(false)}
+                  aria-label="Tutup modal foto profil"
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Preview Avatar */}
+              <div className="flex flex-col items-center gap-3 py-1">
+                <div className="w-24 h-24 rounded-full overflow-hidden border-4 border-amber-500/40 bg-gradient-to-tr from-slate-800 to-slate-700 text-amber-300 flex items-center justify-center shadow-lg">
+                  {pendingAvatar ? (
+                    <img
+                      src={pendingAvatar}
+                      alt={currentUser.fullName}
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <span className="text-2xl font-extrabold">
+                      {getUserInitials(currentUser.fullName)}
+                    </span>
+                  )}
+                </div>
+
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*"
+                  onChange={handleAvatarFileChange}
+                  className="hidden"
+                />
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isSavingAvatar}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-700 text-xs font-bold transition-colors cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                    <span>{pendingAvatar ? 'Ganti Foto' : 'Upload Foto'}</span>
+                  </button>
+
+                  {(currentUser.avatarUrl || pendingAvatar) && (
+                    <button
+                      type="button"
+                      disabled={isSavingAvatar}
+                      onClick={() => {
+                        if (currentUser.avatarUrl) {
+                          handleRemoveAvatar();
+                        } else {
+                          setPendingAvatar(null);
+                          setHasAvatarChanged(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-rose-50 dark:bg-rose-950/50 hover:bg-rose-100 dark:hover:bg-rose-950 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800/70 text-xs font-bold transition-colors cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Hapus</span>
+                    </button>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 text-center">
+                  Format JPG, PNG, atau WebP. Foto otomatis dipotong persegi &amp; disimpan ke MySQL.
+                </p>
+              </div>
+
+              {avatarError && (
+                <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 flex items-start gap-2 text-xs text-rose-700 dark:text-rose-300">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{avatarError}</span>
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  type="button"
+                  disabled={isSavingAvatar}
+                  onClick={() => setIsAvatarModalOpen(false)}
+                  className="px-4 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold transition-colors cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  disabled={isSavingAvatar || !hasAvatarChanged}
+                  onClick={handleSaveAvatar}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold transition-colors disabled:opacity-50 cursor-pointer"
+                >
+                  {isSavingAvatar ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Menyimpan...</span>
+                    </>
+                  ) : (
+                    <span>Simpan Foto</span>
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
     </header>
   );
 };

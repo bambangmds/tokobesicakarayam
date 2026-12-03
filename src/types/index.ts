@@ -224,6 +224,7 @@ export interface AuthUser {
   username: string;
   email: string;
   phone?: string;
+  avatarUrl?: string;
   role: UserRole;
   isActive: boolean;
   lastLoginAt?: string;
@@ -246,4 +247,66 @@ export interface AuthSessionResponse {
   expiresAt: string;
   user: AuthUser;
 }
+
+export type DatabaseTableGroup =
+  | 'Master Data'
+  | 'Transaksi'
+  | 'Pengaturan'
+  | 'Keamanan & Akun'
+  | 'Lainnya';
+
+export interface DatabaseTableInfo {
+  name: string;
+  label: string;
+  group: DatabaseTableGroup;
+  description: string;
+  rowCount: number;
+  columnCount: number;
+  isAuthTable: boolean;
+  isSessionTable: boolean;
+  defaultBackup: boolean;
+  defaultExport: boolean;
+  exportableToExcel: boolean;
+}
+
+export interface DatabaseTablesResponse {
+  database: string;
+  canManageBackupRestore: boolean;
+  tables: DatabaseTableInfo[];
+}
+
+export interface DatabaseBackupTableEntry {
+  columns: string[];
+  primaryKeys?: string[];
+  rowCount: number;
+  rows: Record<string, any>[];
+}
+
+export interface DatabaseBackupPayload {
+  format: 'tb-mysql-backup-v1';
+  version: number;
+  database: string;
+  exportedAt: string;
+  exportedBy?: string;
+  tableCount: number;
+  totalRows: number;
+  tables: Record<string, DatabaseBackupTableEntry>;
+}
+
+export interface DatabaseRestoreResult {
+  success: boolean;
+  mode: 'replace' | 'upsert';
+  restoredAt: string;
+  restoredTables: Array<{
+    table: string;
+    label: string;
+    restoredRows: number;
+  }>;
+  skippedTables: Array<{
+    table: string;
+    reason: string;
+  }>;
+  totalRows: number;
+}
+
 

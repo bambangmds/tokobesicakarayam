@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import mysql from 'mysql2/promise';
 import dotenv from 'dotenv';
+import ExcelJS from 'exceljs';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 
 dotenv.config();
@@ -12,7 +13,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-app.use(express.json({ limit: '4mb' }));
+app.use(express.json({ limit: '15mb' }));
 
 // MySQL Connection Pool Configuration (strictly via Environment Variables)
 const isVercel = Boolean(process.env.VERCEL);
@@ -350,6 +351,7 @@ const LOGIN_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
 const loginAttemptsMap = new Map<string, { count: number; resetAt: number }>();
 
 let authTablesInitialized = false;
+let userAvatarColumnReady = false;
 
 function hashPassword(plainPassword: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -403,11 +405,37 @@ function mapAuthUserRow(r: any) {
     username: r.username,
     email: r.email,
     phone: r.phone || '',
+    avatarUrl: r.avatar_url || '',
     role: r.role || 'kasir',
     isActive: Boolean(Number(r.is_active ?? 1)),
     lastLoginAt: r.last_login_at ? new Date(r.last_login_at).toISOString() : undefined,
     createdAt: r.created_at ? new Date(r.created_at).toISOString() : undefined,
   };
+}
+
+async function ensureUserAvatarColumn(): Promise<boolean> {
+  if (userAvatarColumnReady) return true;
+  try {
+    const [cols]: any = await queryPool(
+      `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users' AND COLUMN_NAME = 'avatar_url'
+       LIMIT 1`
+    );
+    if (cols && cols.length > 0) {
+      userAvatarColumnReady = true;
+      return true;
+    }
+    await queryPool('ALTER TABLE `users` ADD COLUMN `avatar_url` MEDIUMTEXT NULL AFTER `phone`');
+    userAvatarColumnReady = true;
+    return true;
+  } catch (err: any) {
+    if (err?.code === 'ER_DUP_FIELDNAME') {
+      userAvatarColumnReady = true;
+      return true;
+    }
+    console.warn('[Auth] Unable to auto-ensure users.avatar_url column:', err?.message || err);
+    return false;
+  }
 }
 
 function getRateLimitKey(req: express.Request, identifier: string): string {
@@ -456,6 +484,7 @@ async function ensureAuthTables(): Promise<boolean> {
         \`username\` VARCHAR(50) NOT NULL,
         \`email\` VARCHAR(150) NOT NULL,
         \`phone\` VARCHAR(30) DEFAULT NULL,
+        \`avatar_url\` MEDIUMTEXT DEFAULT NULL,
         \`password_hash\` VARCHAR(255) NOT NULL,
         \`role\` ENUM('owner', 'admin', 'kasir', 'gudang') NOT NULL DEFAULT 'kasir',
         \`is_active\` TINYINT(1) NOT NULL DEFAULT 1,
@@ -566,9 +595,11 @@ function extractBearerToken(req: express.Request): string | null {
 }
 
 async function resolveSessionUser(token: string) {
+  const hasAvatarCol = await ensureUserAvatarColumn();
+  const avatarSelect = hasAvatarCol ? 'u.avatar_url,' : "'' AS avatar_url,";
   const tokenHash = hashSessionToken(token);
   const [rows]: any = await queryPool(
-    `SELECT u.id, u.full_name, u.username, u.email, u.phone, u.role, u.is_active, u.last_login_at, u.created_at,
+    `SELECT u.id, u.full_name, u.username, u.email, u.phone, ${avatarSelect} u.role, u.is_active, u.last_login_at, u.created_at,
             s.id AS session_id, s.expires_at
      FROM user_sessions s
      INNER JOIN users u ON u.id = s.user_id
@@ -721,7 +752,7 @@ app.post('/api/auth/register', async (req, res) => {
       );
 
       const [userRows]: any = await conn.query(
-        'SELECT id, full_name, username, email, phone, role, is_active, last_login_at, created_at FROM users WHERE id = ? LIMIT 1',
+        `SELECT id, full_name, username, email, phone, ${userAvatarColumnReady ? 'avatar_url,' : "'' AS avatar_url,"} role, is_active, last_login_at, created_at FROM users WHERE id = ? LIMIT 1`,
         [userId]
       );
 
@@ -771,8 +802,10 @@ app.post('/api/auth/login', async (req, res) => {
       });
     }
 
+    const hasAvatarCol = await ensureUserAvatarColumn();
+    const avatarSelect = hasAvatarCol ? 'avatar_url,' : "'' AS avatar_url,";
     const [rows]: any = await queryPool(
-      `SELECT id, full_name, username, email, phone, password_hash, role, is_active, last_login_at, created_at
+      `SELECT id, full_name, username, email, phone, ${avatarSelect} password_hash, role, is_active, last_login_at, created_at
        FROM users
        WHERE username = ? OR email = ?
        LIMIT 1`,
@@ -871,6 +904,58 @@ app.get('/api/auth/me', (req, res) => {
     success: true,
     user: (req as any).authUser,
   });
+});
+
+// Protected: Update current user's profile avatar photo in MySQL
+app.put('/api/auth/avatar', async (req, res) => {
+  try {
+    const authUser = (req as any).authUser;
+    if (!authUser?.id) {
+      return res.status(401).json({ error: 'Sesi login tidak valid.' });
+    }
+
+    const colReady = await ensureUserAvatarColumn();
+    if (!colReady) {
+      return res.status(500).json({
+        error: 'Kolom avatar_url pada tabel users belum tersedia dan tidak dapat ditambahkan otomatis. Periksa hak akses ALTER TABLE user MySQL Anda.',
+      });
+    }
+
+    const rawAvatar = req.body?.avatarUrl;
+    let cleanAvatar: string | null = null;
+    if (typeof rawAvatar === 'string' && rawAvatar.trim().length > 0) {
+      const trimmed = rawAvatar.trim();
+      if (!/^data:image\/(jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+        return res.status(400).json({ error: 'Format gambar tidak valid. Gunakan JPG, PNG, atau WebP.' });
+      }
+      if (trimmed.length > 600_000) {
+        return res.status(400).json({ error: 'Ukuran gambar terlalu besar setelah kompresi. Pilih gambar yang lebih kecil.' });
+      }
+      cleanAvatar = trimmed;
+    }
+
+    await queryPool(
+      'UPDATE users SET avatar_url = ?, updated_at = NOW() WHERE id = ?',
+      [cleanAvatar, authUser.id]
+    );
+
+    const [rows]: any = await queryPool(
+      'SELECT id, full_name, username, email, phone, avatar_url, role, is_active, last_login_at, created_at FROM users WHERE id = ? LIMIT 1',
+      [authUser.id]
+    );
+
+    if (!rows || rows.length === 0) {
+      return res.status(404).json({ error: 'Akun pengguna tidak ditemukan.' });
+    }
+
+    res.json({
+      success: true,
+      user: mapAuthUserRow(rows[0]),
+    });
+  } catch (err: any) {
+    console.error('Error updating user avatar:', err);
+    sendApiError(res, err, 'Gagal menyimpan foto profil ke database MySQL');
+  }
 });
 
 // Protected: Logout (revoke active session token in MySQL)
@@ -3176,6 +3261,923 @@ Tugas:
     }
     const mapped = mapGeminiError(err);
     res.status(mapped.status).json({ error: mapped.message });
+  }
+});
+
+// =========================================================================
+// DATABASE BACKUP, RESTORE & EXCEL EXPORT ENDPOINTS
+// =========================================================================
+
+interface TableMetaPreset {
+  label: string;
+  group: 'Master Data' | 'Transaksi' | 'Pengaturan' | 'Keamanan & Akun' | 'Lainnya';
+  description: string;
+  isAuthTable?: boolean;
+  isSessionTable?: boolean;
+  defaultBackup?: boolean;
+  defaultExport?: boolean;
+}
+
+const DB_TABLE_PRESETS: Record<string, TableMetaPreset> = {
+  products: {
+    label: 'Master Barang / Material',
+    group: 'Master Data',
+    description: 'Daftar produk, SKU, harga beli/jual, stok, dan lokasi gudang',
+    defaultBackup: true,
+    defaultExport: true,
+  },
+  customers: {
+    label: 'Master Pelanggan',
+    group: 'Master Data',
+    description: 'Data pelanggan toko beserta saldo piutang',
+    defaultBackup: true,
+    defaultExport: true,
+  },
+  suppliers: {
+    label: 'Master Supplier',
+    group: 'Master Data',
+    description: 'Data pemasok material, kontak, dan alamat',
+    defaultBackup: true,
+    defaultExport: true,
+  },
+  sale_transactions: {
+    label: 'Transaksi Penjualan',
+    group: 'Transaksi',
+    description: 'Header nota penjualan, metode bayar, status lunas/piutang',
+    defaultBackup: true,
+    defaultExport: true,
+  },
+  sale_items: {
+    label: 'Item Detail Penjualan',
+    group: 'Transaksi',
+    description: 'Rincian barang terjual per nota penjualan',
+    defaultBackup: true,
+    defaultExport: true,
+  },
+  purchase_transactions: {
+    label: 'Transaksi Pembelian',
+    group: 'Transaksi',
+    description: 'Header pembelian stok ke supplier dan status utang',
+    defaultBackup: true,
+    defaultExport: true,
+  },
+  purchase_items: {
+    label: 'Item Detail Pembelian',
+    group: 'Transaksi',
+    description: 'Rincian material yang dibeli dari supplier',
+    defaultBackup: true,
+    defaultExport: true,
+  },
+  purchase_payments: {
+    label: 'Pembayaran Hutang Pembelian',
+    group: 'Transaksi',
+    description: 'Riwayat pelunasan/cicilan hutang pembelian ke supplier',
+    defaultBackup: true,
+    defaultExport: true,
+  },
+  purchase_cancellations: {
+    label: 'Pembatalan Pembelian',
+    group: 'Transaksi',
+    description: 'Catatan retur atau pembatalan transaksi pembelian',
+    defaultBackup: true,
+    defaultExport: true,
+  },
+  stock_mutations: {
+    label: 'Riwayat Mutasi Stok',
+    group: 'Transaksi',
+    description: 'Log keluar masuk barang dan hasil stock opname',
+    defaultBackup: true,
+    defaultExport: true,
+  },
+  operational_expenses: {
+    label: 'Pengeluaran Operasional',
+    group: 'Transaksi',
+    description: 'Biaya operasional toko seperti listrik, bensin, gaji, dll.',
+    defaultBackup: true,
+    defaultExport: true,
+  },
+  store_settings: {
+    label: 'Pengaturan Profil Toko',
+    group: 'Pengaturan',
+    description: 'Identitas toko, alamat, nomor WA, dan teks nota',
+    defaultBackup: true,
+    defaultExport: true,
+  },
+  product_categories: {
+    label: 'Kategori Barang',
+    group: 'Pengaturan',
+    description: 'Master referensi kategori produk',
+    defaultBackup: true,
+    defaultExport: true,
+  },
+  product_units: {
+    label: 'Satuan Barang',
+    group: 'Pengaturan',
+    description: 'Master referensi satuan produk (Batang, Sak, Kg, dll.)',
+    defaultBackup: true,
+    defaultExport: true,
+  },
+  expense_categories: {
+    label: 'Kategori Pengeluaran',
+    group: 'Pengaturan',
+    description: 'Master referensi jenis biaya operasional',
+    defaultBackup: true,
+    defaultExport: true,
+  },
+  users: {
+    label: 'Akun Pengguna',
+    group: 'Keamanan & Akun',
+    description: 'Data akun login, nama lengkap, email, dan peran pengguna',
+    isAuthTable: true,
+    defaultBackup: true,
+    defaultExport: false,
+  },
+  auth_login_logs: {
+    label: 'Riwayat Log Login',
+    group: 'Keamanan & Akun',
+    description: 'Catatan audit aktivitas login berhasil & gagal',
+    isAuthTable: true,
+    defaultBackup: false,
+    defaultExport: false,
+  },
+  user_sessions: {
+    label: 'Sesi Login Aktif',
+    group: 'Keamanan & Akun',
+    description: 'Token sesi login aktif sementara (otomatis dikecualikan saat restore)',
+    isAuthTable: true,
+    isSessionTable: true,
+    defaultBackup: false,
+    defaultExport: false,
+  },
+};
+
+const DB_GROUP_ORDER: Record<string, number> = {
+  'Master Data': 1,
+  Transaksi: 2,
+  Pengaturan: 3,
+  'Keamanan & Akun': 4,
+  Lainnya: 5,
+};
+
+const SAFE_SQL_IDENTIFIER = /^[a-zA-Z0-9_]+$/;
+const EXCEL_REDACTED_COLUMNS = new Set(['password_hash', 'token_hash']);
+const BACKUP_FORMAT_ID = 'tb-mysql-backup-v1';
+
+interface LiveTableSchema {
+  name: string;
+  label: string;
+  group: 'Master Data' | 'Transaksi' | 'Pengaturan' | 'Keamanan & Akun' | 'Lainnya';
+  description: string;
+  rowCount: number;
+  columnCount: number;
+  columns: Array<{
+    name: string;
+    dataType: string;
+    isPrimaryKey: boolean;
+    isGenerated: boolean;
+  }>;
+  isAuthTable: boolean;
+  isSessionTable: boolean;
+  defaultBackup: boolean;
+  defaultExport: boolean;
+}
+
+function isAdminUser(req: express.Request): boolean {
+  const role = String((req as any).authUser?.role || '').toLowerCase();
+  return role === 'owner' || role === 'admin';
+}
+
+function formatFilenameTimestamp(date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+}
+
+async function getLiveDatabaseSchema(): Promise<{ database: string; tables: LiveTableSchema[] }> {
+  const [dbRows]: any = await queryPool('SELECT DATABASE() AS dbName');
+  const database = String(dbRows?.[0]?.dbName || activeDbConfig.database || 'mysql');
+
+  const [tableRows]: any = await queryPool(
+    `SELECT TABLE_NAME AS tableName
+     FROM INFORMATION_SCHEMA.TABLES
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE'
+     ORDER BY TABLE_NAME ASC`
+  );
+
+  const [columnRows]: any = await queryPool(
+    `SELECT TABLE_NAME AS tableName,
+            COLUMN_NAME AS columnName,
+            DATA_TYPE AS dataType,
+            COLUMN_KEY AS columnKey,
+            EXTRA AS extra
+     FROM INFORMATION_SCHEMA.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE()
+     ORDER BY TABLE_NAME ASC, ORDINAL_POSITION ASC`
+  );
+
+  const columnsByTable = new Map<string, LiveTableSchema['columns']>();
+  for (const col of columnRows || []) {
+    const tName = String(col.tableName || '');
+    const cName = String(col.columnName || '');
+    if (!SAFE_SQL_IDENTIFIER.test(tName) || !SAFE_SQL_IDENTIFIER.test(cName)) continue;
+    const list = columnsByTable.get(tName) || [];
+    const extraStr = String(col.extra || '').toUpperCase();
+    list.push({
+      name: cName,
+      dataType: String(col.dataType || '').toLowerCase(),
+      isPrimaryKey: String(col.columnKey || '').toUpperCase() === 'PRI',
+      isGenerated: extraStr.includes('GENERATED'),
+    });
+    columnsByTable.set(tName, list);
+  }
+
+  const tables: LiveTableSchema[] = [];
+  for (const row of tableRows || []) {
+    const name = String(row.tableName || '');
+    if (!SAFE_SQL_IDENTIFIER.test(name)) continue;
+
+    let rowCount = 0;
+    try {
+      const [countRows]: any = await queryPool(`SELECT COUNT(*) AS cnt FROM \`${name}\``);
+      rowCount = Number(countRows?.[0]?.cnt || 0);
+    } catch {
+      rowCount = 0;
+    }
+
+    const preset = DB_TABLE_PRESETS[name];
+    const cols = columnsByTable.get(name) || [];
+
+    tables.push({
+      name,
+      label: preset?.label || name.replace(/_/g, ' ').replace(/\b\w/g, (ch) => ch.toUpperCase()),
+      group: preset?.group || 'Lainnya',
+      description: preset?.description || `Tabel database MySQL (${name})`,
+      rowCount,
+      columnCount: cols.length,
+      columns: cols,
+      isAuthTable: Boolean(preset?.isAuthTable),
+      isSessionTable: Boolean(preset?.isSessionTable),
+      defaultBackup: preset ? Boolean(preset.defaultBackup) : true,
+      defaultExport: preset ? Boolean(preset.defaultExport) : true,
+    });
+  }
+
+  tables.sort((a, b) => {
+    const groupDiff = (DB_GROUP_ORDER[a.group] || 99) - (DB_GROUP_ORDER[b.group] || 99);
+    if (groupDiff !== 0) return groupDiff;
+    return a.name.localeCompare(b.name);
+  });
+
+  return { database, tables };
+}
+
+function normalizeMysqlValueForRestore(value: any, dataType: string): any {
+  if (value === undefined || value === null) return null;
+
+  if (dataType === 'json') {
+    if (typeof value === 'string') return value;
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return null;
+    }
+  }
+
+  if (typeof value === 'object') {
+    if (value instanceof Date && !Number.isNaN(value.getTime())) {
+      return value.toISOString().slice(0, 19).replace('T', ' ');
+    }
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return String(value);
+    }
+  }
+
+  if (typeof value === 'string') {
+    if ((dataType === 'datetime' || dataType === 'timestamp') && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(value)) {
+      return value.slice(0, 19).replace('T', ' ');
+    }
+    if (dataType === 'date' && /^\d{4}-\d{2}-\d{2}T/.test(value)) {
+      return value.slice(0, 10);
+    }
+  }
+
+  if (typeof value === 'boolean') {
+    return value ? 1 : 0;
+  }
+
+  return value;
+}
+
+function sanitizeExcelCellValue(colName: string, rawValue: any): string | number | boolean | null {
+  if (rawValue === null || rawValue === undefined) return '';
+
+  if (colName === 'avatar_url' && typeof rawValue === 'string') {
+    return rawValue.startsWith('data:image/') ? '[Foto Profil Tersimpan]' : rawValue.slice(0, 120);
+  }
+
+  if (typeof rawValue === 'number') {
+    return Number.isFinite(rawValue) ? rawValue : '';
+  }
+
+  if (typeof rawValue === 'boolean') {
+    return rawValue;
+  }
+
+  let str = '';
+  if (rawValue instanceof Date) {
+    str = Number.isNaN(rawValue.getTime()) ? '' : rawValue.toISOString().slice(0, 19).replace('T', ' ');
+  } else if (typeof rawValue === 'object') {
+    try {
+      str = JSON.stringify(rawValue);
+    } catch {
+      str = String(rawValue);
+    }
+  } else {
+    str = String(rawValue);
+  }
+
+  // Neutralize Excel formula injection on string values (allow pure numeric strings handled as text safely)
+  if (/^[=+\-@\t\r]/.test(str) && !/^-\d+(\.\d+)?$/.test(str.trim())) {
+    return `'${str}`;
+  }
+
+  // Prevent Excel cell 32,767 char hard limit overflow
+  if (str.length > 32000) {
+    return `${str.slice(0, 32000)}... [dipotong]`;
+  }
+
+  return str;
+}
+
+function makeUniqueExcelSheetName(rawName: string, usedNames: Set<string>): string {
+  const cleaned = rawName.replace(/[\\/*?:[\]]/g, ' ').trim() || 'Sheet';
+  let candidate = cleaned.slice(0, 31).trim() || 'Sheet';
+  let suffix = 2;
+  while (usedNames.has(candidate.toLowerCase())) {
+    const tag = ` (${suffix})`;
+    candidate = `${cleaned.slice(0, Math.max(1, 31 - tag.length)).trim()}${tag}`;
+    suffix += 1;
+  }
+  usedNames.add(candidate.toLowerCase());
+  return candidate;
+}
+
+// Protected: List live MySQL tables with row counts and metadata
+app.get('/api/database/tables', async (req, res) => {
+  try {
+    const admin = isAdminUser(req);
+    const { database, tables } = await getLiveDatabaseSchema();
+
+    const visibleTables = tables
+      .filter((t) => (admin ? true : !t.isAuthTable))
+      .map((t) => ({
+        name: t.name,
+        label: t.label,
+        group: t.group,
+        description: t.description,
+        rowCount: t.rowCount,
+        columnCount: t.columnCount,
+        isAuthTable: t.isAuthTable,
+        isSessionTable: t.isSessionTable,
+        defaultBackup: t.defaultBackup,
+        defaultExport: t.defaultExport,
+        exportableToExcel: !t.isSessionTable && (admin || !t.isAuthTable),
+      }));
+
+    res.json({
+      database,
+      canManageBackupRestore: admin,
+      tables: visibleTables,
+    });
+  } catch (err: any) {
+    console.error('Error listing database tables:', err);
+    sendApiError(res, err, 'Gagal membaca daftar tabel database MySQL');
+  }
+});
+
+// Protected (Owner/Admin only): Download MySQL backup in structured JSON (for Restore) or SQL dump
+app.post('/api/database/backup', async (req, res) => {
+  try {
+    if (!isAdminUser(req)) {
+      return res.status(403).json({
+        error: 'Akses ditolak. Hanya pengguna dengan peran Owner atau Admin yang dapat membuat backup database.',
+      });
+    }
+
+    const format = req.body?.format === 'sql' ? 'sql' : 'json';
+    const requestedTables = Array.isArray(req.body?.tables) ? req.body.tables : null;
+
+    const { database, tables } = await getLiveDatabaseSchema();
+    const tableMap = new Map(tables.map((t) => [t.name, t]));
+
+    let selectedTables: LiveTableSchema[];
+    if (requestedTables && requestedTables.length > 0) {
+      const uniqueNames: string[] = Array.from(
+        new Set<string>(
+          requestedTables
+            .map((t: unknown) => String(t || '').trim())
+            .filter((t: string): t is string => Boolean(t))
+        )
+      );
+      selectedTables = [];
+      for (const name of uniqueNames) {
+        const schema = tableMap.get(name);
+        if (!schema) {
+          return res.status(400).json({ error: `Tabel '${name}' tidak ditemukan di database MySQL.` });
+        }
+        selectedTables.push(schema);
+      }
+    } else {
+      selectedTables = tables.filter((t) => t.defaultBackup && !t.isSessionTable);
+    }
+
+    if (selectedTables.length === 0) {
+      return res.status(400).json({ error: 'Pilih minimal satu tabel untuk di-backup.' });
+    }
+
+    const exportedAt = new Date().toISOString();
+    const exportedBy = String((req as any).authUser?.username || (req as any).authUser?.fullName || 'admin');
+    const safeDbSlug = database.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const stamp = formatFilenameTimestamp();
+
+    if (format === 'json') {
+      const backupTables: Record<
+        string,
+        {
+          columns: string[];
+          primaryKeys: string[];
+          rowCount: number;
+          rows: Record<string, any>[];
+        }
+      > = {};
+      let totalRows = 0;
+
+      for (const table of selectedTables) {
+        const [rows]: any = await queryPool(`SELECT * FROM \`${table.name}\``);
+        const safeRows = Array.isArray(rows) ? rows : [];
+        totalRows += safeRows.length;
+        backupTables[table.name] = {
+          columns: table.columns.filter((c) => !c.isGenerated).map((c) => c.name),
+          primaryKeys: table.columns.filter((c) => c.isPrimaryKey).map((c) => c.name),
+          rowCount: safeRows.length,
+          rows: safeRows,
+        };
+      }
+
+      const payload = {
+        format: BACKUP_FORMAT_ID,
+        version: 1,
+        database,
+        exportedAt,
+        exportedBy,
+        tableCount: selectedTables.length,
+        totalRows,
+        tables: backupTables,
+      };
+
+      const filename = `backup-mysql-${safeDbSlug}-${stamp}.json`;
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.setHeader('X-Backup-Filename', filename);
+      return res.send(JSON.stringify(payload, null, 2));
+    }
+
+    // format === 'sql' (safe server-generated dump using mysql.escape for phpMyAdmin / CLI)
+    const sqlLines: string[] = [
+      `-- ==============================================================`,
+      `-- Backup Database MySQL: ${database}`,
+      `-- Waktu Export : ${exportedAt}`,
+      `-- Dibuat Oleh  : ${exportedBy}`,
+      `-- Jumlah Tabel : ${selectedTables.length}`,
+      `-- ==============================================================`,
+      '',
+      'SET NAMES utf8mb4;',
+      'SET FOREIGN_KEY_CHECKS = 0;',
+      '',
+    ];
+
+    for (const table of selectedTables) {
+      sqlLines.push(`-- --------------------------------------------------------------`);
+      sqlLines.push(`-- Tabel: \`${table.name}\``);
+      sqlLines.push(`-- --------------------------------------------------------------`);
+
+      try {
+        const [createRows]: any = await queryPool(`SHOW CREATE TABLE \`${table.name}\``);
+        const createSql = createRows?.[0]?.['Create Table'];
+        if (typeof createSql === 'string' && createSql.trim()) {
+          sqlLines.push(`DROP TABLE IF EXISTS \`${table.name}\`;`);
+          sqlLines.push(`${createSql};`);
+          sqlLines.push('');
+        }
+      } catch {
+        // Fallback if SHOW CREATE TABLE is restricted
+        sqlLines.push(`DELETE FROM \`${table.name}\`;`);
+      }
+
+      const writableCols = table.columns.filter((c) => !c.isGenerated);
+      if (writableCols.length === 0) continue;
+
+      const [rows]: any = await queryPool(`SELECT * FROM \`${table.name}\``);
+      const safeRows = Array.isArray(rows) ? rows : [];
+      if (safeRows.length === 0) {
+        sqlLines.push(`-- (Tabel kosong: 0 baris)`);
+        sqlLines.push('');
+        continue;
+      }
+
+      const colListSql = writableCols.map((c) => `\`${c.name}\``).join(', ');
+      const batchSize = 100;
+      for (let i = 0; i < safeRows.length; i += batchSize) {
+        const batch = safeRows.slice(i, i + batchSize);
+        const valueTuples = batch.map((r: Record<string, any>) => {
+          const vals = writableCols.map((col) => {
+            const normalized = normalizeMysqlValueForRestore(r[col.name], col.dataType);
+            return mysql.escape(normalized);
+          });
+          return `(${vals.join(', ')})`;
+        });
+        sqlLines.push(`INSERT INTO \`${table.name}\` (${colListSql}) VALUES`);
+        sqlLines.push(`${valueTuples.join(',\n')};`);
+      }
+      sqlLines.push('');
+    }
+
+    sqlLines.push('SET FOREIGN_KEY_CHECKS = 1;');
+    sqlLines.push('');
+
+    const filename = `backup-mysql-${safeDbSlug}-${stamp}.sql`;
+    res.setHeader('Content-Type', 'application/sql; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('X-Backup-Filename', filename);
+    return res.send(sqlLines.join('\n'));
+  } catch (err: any) {
+    console.error('Error creating MySQL backup:', err);
+    sendApiError(res, err, 'Gagal membuat file backup database MySQL');
+  }
+});
+
+// Protected (Owner/Admin only): Safely restore structured JSON backup inside a single MySQL transaction
+app.post('/api/database/restore', async (req, res) => {
+  try {
+    if (!isAdminUser(req)) {
+      return res.status(403).json({
+        error: 'Akses ditolak. Hanya pengguna dengan peran Owner atau Admin yang dapat melakukan restore database.',
+      });
+    }
+
+    const backup = req.body?.backup;
+    const mode = req.body?.mode === 'upsert' ? 'upsert' : 'replace';
+    const requestedTables = Array.isArray(req.body?.selectedTables) ? req.body.selectedTables : null;
+
+    if (!backup || typeof backup !== 'object' || backup.format !== BACKUP_FORMAT_ID) {
+      return res.status(400).json({
+        error: 'Format file backup tidak valid. Gunakan file backup JSON yang dihasilkan dari menu Backup aplikasi ini.',
+      });
+    }
+
+    if (!backup.tables || typeof backup.tables !== 'object' || Array.isArray(backup.tables)) {
+      return res.status(400).json({ error: 'Struktur data tabel pada file backup tidak ditemukan.' });
+    }
+
+    const { tables: liveTables } = await getLiveDatabaseSchema();
+    const liveTableMap = new Map(liveTables.map((t) => [t.name, t]));
+
+    const backupTableNames = Object.keys(backup.tables);
+    const candidateNames: string[] =
+      requestedTables && requestedTables.length > 0
+        ? Array.from(
+            new Set<string>(
+              requestedTables
+                .map((t: unknown) => String(t || '').trim())
+                .filter((t: string): t is string => Boolean(t))
+            )
+          )
+        : backupTableNames;
+
+    const skippedTables: Array<{ table: string; reason: string }> = [];
+    const tablesToRestore: Array<{ schema: LiveTableSchema; rows: Record<string, any>[] }> = [];
+
+    for (const name of candidateNames) {
+      if (!SAFE_SQL_IDENTIFIER.test(name)) {
+        skippedTables.push({ table: name, reason: 'Nama tabel tidak valid' });
+        continue;
+      }
+      if (name === 'user_sessions') {
+        skippedTables.push({ table: name, reason: 'Dikecualikan otomatis agar sesi login aktif tetap aman' });
+        continue;
+      }
+      const liveSchema = liveTableMap.get(name);
+      if (!liveSchema) {
+        skippedTables.push({ table: name, reason: 'Tabel tidak ditemukan di database MySQL saat ini' });
+        continue;
+      }
+      const backupEntry = backup.tables[name];
+      if (!backupEntry || !Array.isArray(backupEntry.rows)) {
+        skippedTables.push({ table: name, reason: 'Data baris pada file backup tidak valid' });
+        continue;
+      }
+      tablesToRestore.push({ schema: liveSchema, rows: backupEntry.rows });
+    }
+
+    if (tablesToRestore.length === 0) {
+      return res.status(400).json({
+        error: 'Tidak ada tabel valid yang dapat dipulihkan dari file backup ini.',
+        skippedTables,
+      });
+    }
+
+    const restoredSummary = await withTransaction(async (conn) => {
+      const results: Array<{ table: string; label: string; restoredRows: number }> = [];
+      let totalRows = 0;
+
+      await conn.query('SET FOREIGN_KEY_CHECKS = 0');
+      try {
+        for (const { schema, rows } of tablesToRestore) {
+          const writableCols = schema.columns.filter((c) => !c.isGenerated);
+          const colTypeMap = new Map(writableCols.map((c) => [c.name, c.dataType]));
+
+          if (mode === 'replace') {
+            await conn.query(`DELETE FROM \`${schema.name}\``);
+          }
+
+          if (rows.length === 0) {
+            results.push({ table: schema.name, label: schema.label, restoredRows: 0 });
+            continue;
+          }
+
+          // Determine intersection of keys present in backup rows & live writable columns
+          const presentKeySet = new Set<string>();
+          for (const row of rows) {
+            if (row && typeof row === 'object') {
+              for (const k of Object.keys(row)) {
+                if (colTypeMap.has(k)) {
+                  presentKeySet.add(k);
+                }
+              }
+            }
+          }
+
+          const targetCols = writableCols.filter((c) => presentKeySet.has(c.name));
+          if (targetCols.length === 0) {
+            results.push({ table: schema.name, label: schema.label, restoredRows: 0 });
+            continue;
+          }
+
+          const colNamesSql = targetCols.map((c) => `\`${c.name}\``).join(', ');
+          const rowPlaceholder = `(${targetCols.map(() => '?').join(', ')})`;
+
+          const nonPkCols = targetCols.filter((c) => !c.isPrimaryKey);
+          const upsertClause =
+            mode === 'upsert'
+              ? nonPkCols.length > 0
+                ? ` ON DUPLICATE KEY UPDATE ${nonPkCols.map((c) => `\`${c.name}\` = VALUES(\`${c.name}\`)`).join(', ')}`
+                : ` ON DUPLICATE KEY UPDATE \`${targetCols[0].name}\` = \`${targetCols[0].name}\``
+              : '';
+
+          const batchSize = 150;
+          let insertedCount = 0;
+          for (let i = 0; i < rows.length; i += batchSize) {
+            const batch = rows.slice(i, i + batchSize).filter((r) => r && typeof r === 'object');
+            if (batch.length === 0) continue;
+
+            const placeholders = batch.map(() => rowPlaceholder).join(', ');
+            const params: any[] = [];
+            for (const row of batch) {
+              for (const col of targetCols) {
+                params.push(normalizeMysqlValueForRestore(row[col.name], col.dataType));
+              }
+            }
+
+            await conn.query(
+              `INSERT INTO \`${schema.name}\` (${colNamesSql}) VALUES ${placeholders}${upsertClause}`,
+              params
+            );
+            insertedCount += batch.length;
+          }
+
+          totalRows += insertedCount;
+          results.push({ table: schema.name, label: schema.label, restoredRows: insertedCount });
+        }
+      } finally {
+        await conn.query('SET FOREIGN_KEY_CHECKS = 1');
+      }
+
+      return { results, totalRows };
+    });
+
+    res.json({
+      success: true,
+      mode,
+      restoredAt: new Date().toISOString(),
+      restoredTables: restoredSummary.results,
+      skippedTables,
+      totalRows: restoredSummary.totalRows,
+    });
+  } catch (err: any) {
+    console.error('Error restoring MySQL backup:', err);
+    sendApiError(res, err, 'Gagal memulihkan data backup ke MySQL (semua perubahan otomatis dibatalkan/rollback)');
+  }
+});
+
+// Protected: Export selected MySQL tables to multi-sheet .xlsx Excel workbook
+app.post('/api/database/export-excel', async (req, res) => {
+  try {
+    const admin = isAdminUser(req);
+    const requestedTables = Array.isArray(req.body?.tables) ? req.body.tables : [];
+
+    if (requestedTables.length === 0) {
+      return res.status(400).json({ error: 'Pilih minimal satu tabel untuk diekspor ke Excel.' });
+    }
+
+    const { database, tables } = await getLiveDatabaseSchema();
+    const tableMap = new Map(tables.map((t) => [t.name, t]));
+    const uniqueNames: string[] = Array.from(
+      new Set<string>(
+        requestedTables
+          .map((t: unknown) => String(t || '').trim())
+          .filter((t: string): t is string => Boolean(t))
+      )
+    );
+
+    const selectedTables: LiveTableSchema[] = [];
+    for (const name of uniqueNames) {
+      const schema = tableMap.get(name);
+      if (!schema) {
+        return res.status(400).json({ error: `Tabel '${name}' tidak ditemukan di database MySQL.` });
+      }
+      if (schema.isSessionTable) {
+        return res.status(403).json({ error: 'Tabel sesi login aktif tidak dapat diekspor ke Excel demi keamanan.' });
+      }
+      if (schema.isAuthTable && !admin) {
+        return res.status(403).json({
+          error: `Tabel '${name}' hanya dapat diekspor oleh pengguna Owner atau Admin.`,
+        });
+      }
+      selectedTables.push(schema);
+    }
+
+    const exportedAt = new Date();
+    const exportedBy = String((req as any).authUser?.fullName || (req as any).authUser?.username || 'Pengguna');
+
+    const workbook = new ExcelJS.Workbook();
+    workbook.creator = exportedBy;
+    workbook.created = exportedAt;
+    workbook.modified = exportedAt;
+
+    const usedSheetNames = new Set<string>();
+    const summarySheetName = makeUniqueExcelSheetName('Ringkasan Ekspor', usedSheetNames);
+    const summarySheet = workbook.addWorksheet(summarySheetName);
+
+    summarySheet.columns = [
+      { header: 'No', key: 'no', width: 8 },
+      { header: 'Nama Tabel MySQL', key: 'table', width: 28 },
+      { header: 'Label Data', key: 'label', width: 30 },
+      { header: 'Kategori', key: 'group', width: 20 },
+      { header: 'Jumlah Baris', key: 'rows', width: 16 },
+      { header: 'Nama Sheet', key: 'sheet', width: 28 },
+    ];
+
+    // Summary title block
+    summarySheet.spliceRows(1, 0, [
+      `LAPORAN EKSPOR DATABASE MYSQL (${database})`,
+    ]);
+    summarySheet.spliceRows(2, 0, [
+      `Diekspor oleh: ${exportedBy} | Waktu: ${exportedAt.toLocaleString('id-ID')}`,
+    ]);
+    summarySheet.spliceRows(3, 0, []);
+
+    summarySheet.mergeCells('A1:F1');
+    summarySheet.mergeCells('A2:F2');
+    summarySheet.getCell('A1').font = { bold: true, size: 13, color: { argb: 'FF0F172A' } };
+    summarySheet.getCell('A2').font = { italic: true, size: 10, color: { argb: 'FF475569' } };
+
+    const summaryHeaderRow = summarySheet.getRow(4);
+    summaryHeaderRow.height = 24;
+    summaryHeaderRow.eachCell((cell) => {
+      cell.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+      cell.alignment = { vertical: 'middle', horizontal: 'left' };
+      cell.border = {
+        top: { style: 'thin', color: { argb: 'FF334155' } },
+        bottom: { style: 'thin', color: { argb: 'FF334155' } },
+        left: { style: 'thin', color: { argb: 'FF334155' } },
+        right: { style: 'thin', color: { argb: 'FF334155' } },
+      };
+    });
+
+    for (let idx = 0; idx < selectedTables.length; idx += 1) {
+      const table = selectedTables[idx];
+      const exportCols = table.columns.filter((c) => !EXCEL_REDACTED_COLUMNS.has(c.name));
+      const selectSql = exportCols.map((c) => `\`${c.name}\``).join(', ');
+
+      const [rows]: any =
+        exportCols.length > 0 ? await queryPool(`SELECT ${selectSql} FROM \`${table.name}\``) : [[]];
+      const safeRows: Record<string, any>[] = Array.isArray(rows) ? rows : [];
+
+      const sheetName = makeUniqueExcelSheetName(table.label || table.name, usedSheetNames);
+      const ws = workbook.addWorksheet(sheetName, {
+        views: [{ state: 'frozen', ySplit: 1 }],
+      });
+
+      const colWidths = exportCols.map((c) => Math.max(12, Math.min(36, c.name.length + 4)));
+
+      // Add header row
+      ws.addRow(exportCols.map((c) => c.name));
+      const headerRow = ws.getRow(1);
+      headerRow.height = 24;
+      headerRow.eachCell((cell) => {
+        cell.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E293B' } };
+        cell.alignment = { vertical: 'middle', horizontal: 'left' };
+        cell.border = {
+          top: { style: 'thin', color: { argb: 'FF334155' } },
+          bottom: { style: 'thin', color: { argb: 'FF334155' } },
+          left: { style: 'thin', color: { argb: 'FF334155' } },
+          right: { style: 'thin', color: { argb: 'FF334155' } },
+        };
+      });
+
+      // Add data rows
+      for (let rIdx = 0; rIdx < safeRows.length; rIdx += 1) {
+        const record = safeRows[rIdx];
+        const values = exportCols.map((col, cIdx) => {
+          const val = sanitizeExcelCellValue(col.name, record[col.name]);
+          const textLen = String(val ?? '').length;
+          if (textLen + 3 > colWidths[cIdx]) {
+            colWidths[cIdx] = Math.min(45, textLen + 3);
+          }
+          return val;
+        });
+        const excelRow = ws.addRow(values);
+        const isEven = rIdx % 2 === 1;
+        excelRow.eachCell({ includeEmpty: true }, (cell, colNumber) => {
+          cell.font = { size: 10, color: { argb: 'FF0F172A' } };
+          if (isEven) {
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } };
+          }
+          cell.border = {
+            bottom: { style: 'hair', color: { argb: 'FFE2E8F0' } },
+            left: { style: 'hair', color: { argb: 'FFE2E8F0' } },
+            right: { style: 'hair', color: { argb: 'FFE2E8F0' } },
+          };
+          const colMeta = exportCols[colNumber - 1];
+          if (
+            colMeta &&
+            typeof cell.value === 'number' &&
+            ['decimal', 'double', 'float', 'int', 'bigint', 'mediumint', 'smallint'].includes(colMeta.dataType)
+          ) {
+            cell.alignment = { horizontal: 'right', vertical: 'middle' };
+          } else {
+            cell.alignment = { horizontal: 'left', vertical: 'middle' };
+          }
+        });
+      }
+
+      exportCols.forEach((_col, i) => {
+        ws.getColumn(i + 1).width = colWidths[i];
+      });
+
+      if (exportCols.length > 0) {
+        ws.autoFilter = {
+          from: { row: 1, column: 1 },
+          to: { row: Math.max(1, safeRows.length + 1), column: exportCols.length },
+        };
+      }
+
+      const sRow = summarySheet.addRow([
+        idx + 1,
+        table.name,
+        table.label,
+        table.group,
+        safeRows.length,
+        sheetName,
+      ]);
+      sRow.eachCell((cell) => {
+        cell.font = { size: 10, color: { argb: 'FF0F172A' } };
+        cell.border = {
+          bottom: { style: 'hair', color: { argb: 'FFCBD5E1' } },
+          left: { style: 'hair', color: { argb: 'FFCBD5E1' } },
+          right: { style: 'hair', color: { argb: 'FFCBD5E1' } },
+        };
+      });
+    }
+
+    const buffer = await workbook.xlsx.writeBuffer();
+    const safeDbSlug = database.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const stamp = formatFilenameTimestamp(exportedAt);
+    const filename = `ekspor-excel-${safeDbSlug}-${stamp}.xlsx`;
+
+    res.setHeader(
+      'Content-Type',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    );
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('X-Export-Filename', filename);
+    res.send(Buffer.from(buffer));
+  } catch (err: any) {
+    console.error('Error exporting tables to Excel:', err);
+    sendApiError(res, err, 'Gagal mengekspor data tabel ke file Excel (.xlsx)');
   }
 });
 

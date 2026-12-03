@@ -11,6 +11,9 @@ import {
   AuthUser,
   AuthStatusResponse,
   AuthSessionResponse,
+  DatabaseTablesResponse,
+  DatabaseBackupPayload,
+  DatabaseRestoreResult,
 } from '../types';
 
 export const NO_INTERNET_MESSAGE = 'Tidak Ada Sambungan Internet';
@@ -152,6 +155,62 @@ async function parseJsonResponse<T>(
   return data as T;
 }
 
+async function downloadFileFromResponse(
+  res: Response,
+  fallbackFilename: string,
+  fallbackError: string
+): Promise<{ filename: string; sizeBytes: number }> {
+  if (res.status === 401) {
+    notifyAuthExpired();
+  }
+
+  if (!res.ok) {
+    const rawText = await res.text();
+    let parsed: any = null;
+    try {
+      parsed = rawText ? JSON.parse(rawText) : null;
+    } catch {
+      parsed = null;
+    }
+
+    if (
+      res.status === 502 ||
+      res.status === 504 ||
+      (parsed && (parsed.code === 'NO_INTERNET' || parsed.error === NO_INTERNET_MESSAGE))
+    ) {
+      notifyConnectionLost();
+      throw new NoInternetError();
+    }
+
+    throw new Error(
+      (parsed && parsed.error) ||
+        (rawText && !rawText.trim().startsWith('<') ? rawText.trim().slice(0, 200) : '') ||
+        `${fallbackError} (HTTP ${res.status})`
+    );
+  }
+
+  const blob = await res.blob();
+  const customHeaderName =
+    res.headers.get('X-Export-Filename') || res.headers.get('X-Backup-Filename');
+  const disposition = res.headers.get('Content-Disposition') || '';
+  const match = disposition.match(/filename="?([^";]+)"?/i);
+  const filename = (customHeaderName || match?.[1] || fallbackFilename).trim();
+
+  const url = URL.createObjectURL(blob);
+  try {
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  return { filename, sizeBytes: blob.size };
+}
+
 export const api = {
   // Check live connection to user's MySQL VPS
   async getDbStatus(): Promise<DbStatusResponse> {
@@ -280,6 +339,16 @@ export const api = {
   async getCurrentUser(): Promise<AuthUser> {
     const res = await apiFetch('/api/auth/me');
     const data = await parseJsonResponse<{ user: AuthUser }>(res, 'Gagal memverifikasi sesi login');
+    return data.user;
+  },
+
+  async updateUserAvatar(avatarUrl: string | null): Promise<AuthUser> {
+    const res = await apiFetch('/api/auth/avatar', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ avatarUrl }),
+    });
+    const data = await parseJsonResponse<{ user: AuthUser }>(res, 'Gagal menyimpan foto profil');
     return data.user;
   },
 
@@ -744,5 +813,60 @@ export const api = {
   async deleteExpenseCategory(id: string): Promise<void> {
     const res = await apiFetch(`/api/expense-categories/${id}`, { method: 'DELETE' });
     await parseJsonResponse(res, 'Gagal menghapus kategori pengeluaran dari MySQL');
+  },
+
+  // Database Backup, Restore & Excel Export
+  async getDatabaseTables(): Promise<DatabaseTablesResponse> {
+    const res = await apiFetch('/api/database/tables', { cache: 'no-store' });
+    return await parseJsonResponse<DatabaseTablesResponse>(
+      res,
+      'Gagal mengambil daftar tabel database MySQL'
+    );
+  },
+
+  async downloadDatabaseBackup(
+    tables: string[],
+    format: 'json' | 'sql' = 'json'
+  ): Promise<{ filename: string; sizeBytes: number }> {
+    const res = await apiFetch('/api/database/backup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tables, format }),
+    });
+    const fallbackName = `backup-mysql.${format}`;
+    return await downloadFileFromResponse(
+      res,
+      fallbackName,
+      'Gagal mengunduh file backup database MySQL'
+    );
+  },
+
+  async restoreDatabaseBackup(payload: {
+    backup: DatabaseBackupPayload;
+    selectedTables: string[];
+    mode: 'replace' | 'upsert';
+  }): Promise<DatabaseRestoreResult> {
+    const res = await apiFetch('/api/database/restore', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return await parseJsonResponse<DatabaseRestoreResult>(
+      res,
+      'Gagal memulihkan data backup ke database MySQL'
+    );
+  },
+
+  async exportTablesToExcel(tables: string[]): Promise<{ filename: string; sizeBytes: number }> {
+    const res = await apiFetch('/api/database/export-excel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tables }),
+    });
+    return await downloadFileFromResponse(
+      res,
+      'ekspor-database-mysql.xlsx',
+      'Gagal mengekspor tabel ke file Excel (.xlsx)'
+    );
   },
 };

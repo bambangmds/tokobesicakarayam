@@ -37,6 +37,7 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
+  const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState<boolean>(false);
   const [isSqlModalOpen, setIsSqlModalOpen] = useState<boolean>(false);
   const [sqlModalInitialTab, setSqlModalInitialTab] = useState<SqlScriptTab>('auth');
   const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
@@ -182,6 +183,7 @@ export default function App() {
   const handleLogout = useCallback(async () => {
     await api.logout();
     clearAllData();
+    setIsMobileSidebarOpen(false);
     setCurrentUser(null);
     setSessionNotice('Anda telah keluar dari sesi aplikasi.');
     setIsLoadingInitial(false);
@@ -291,18 +293,22 @@ export default function App() {
         storeSettings={storeSettings}
         currentUser={currentUser}
         onLogout={handleLogout}
+        isMobileSidebarOpen={isMobileSidebarOpen}
+        onToggleMobileSidebar={() => setIsMobileSidebarOpen((prev) => !prev)}
       />
 
       {/* Main Content Layout with Fixed Sidebar */}
       <div className="flex-1 flex overflow-hidden h-[calc(100vh-4rem)]">
         
-        {/* Stationary Sidebar */}
+        {/* Stationary Desktop Sidebar + Mobile Drawer */}
         <Sidebar
           activeTab={activeTab}
           setActiveTab={setActiveTab}
           lowStockCount={lowStockCount}
           storeSettings={storeSettings}
           isConnected={isConnected}
+          isMobileOpen={isMobileSidebarOpen}
+          onCloseMobile={() => setIsMobileSidebarOpen(false)}
         />
 
         {/* Scrollable Main Content Viewport */}

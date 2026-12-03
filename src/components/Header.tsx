@@ -8,7 +8,9 @@ import {
   Database,
   RefreshCw,
   CheckCircle2,
-  LogOut
+  LogOut,
+  Menu,
+  X
 } from 'lucide-react';
 import { ActiveTab, AuthUser, StoreSettings } from '../types';
 import { DbStatusResponse } from '../services/api';
@@ -26,6 +28,8 @@ interface HeaderProps {
   storeSettings?: StoreSettings | null;
   currentUser?: AuthUser | null;
   onLogout?: () => void;
+  isMobileSidebarOpen?: boolean;
+  onToggleMobileSidebar?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -40,6 +44,8 @@ export const Header: React.FC<HeaderProps> = ({
   storeSettings,
   currentUser,
   onLogout,
+  isMobileSidebarOpen = false,
+  onToggleMobileSidebar,
 }) => {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [refreshSuccess, setRefreshSuccess] = useState(false);
@@ -92,20 +98,31 @@ export const Header: React.FC<HeaderProps> = ({
   return (
     <header className="sticky top-0 z-30 h-16 bg-slate-200/95 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-300 dark:border-slate-800 px-4 md:px-6 flex items-center justify-between gap-4 transition-colors shrink-0">
       
-      {/* Zone 1: Wordmark & Store Name */}
-      <div className="flex items-center gap-3 shrink-0">
-        <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-amber-500 to-amber-600 text-white flex items-center justify-center font-bold shadow-md shadow-amber-500/20">
+      {/* Zone 1: Mobile Menu Trigger + Wordmark & Store Name */}
+      <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+        {onToggleMobileSidebar && (
+          <button
+            type="button"
+            onClick={onToggleMobileSidebar}
+            aria-label={isMobileSidebarOpen ? 'Tutup menu' : 'Buka menu navigasi'}
+            aria-expanded={isMobileSidebarOpen}
+            className="md:hidden p-2 rounded-xl bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors shrink-0 cursor-pointer"
+          >
+            {isMobileSidebarOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+          </button>
+        )}
+        <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-amber-500 to-amber-600 text-white flex items-center justify-center font-bold shadow-md shadow-amber-500/20 shrink-0">
           <Store className="w-5 h-5" />
         </div>
         <div 
-          className="flex flex-col cursor-default"
+          className="flex flex-col cursor-default min-w-0"
           title={storeTooltip}
         >
-          <a href="#" className="text-base font-extrabold text-slate-900 dark:text-white tracking-tight whitespace-nowrap shrink-0 uppercase">
+          <a href="#" className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white tracking-tight truncate uppercase">
             {storeName}
           </a>
-          <div className="flex items-center gap-2 -mt-0.5">
-            <span className="text-xs text-amber-800 dark:text-amber-300 font-mono font-bold">
+          <div className="flex items-center gap-2 -mt-0.5 min-w-0">
+            <span className="text-[11px] sm:text-xs text-amber-800 dark:text-amber-300 font-mono font-bold truncate">
               {getTabTitle()}
             </span>
             {(storeAddress || storePhone) && (

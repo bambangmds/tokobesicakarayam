@@ -15,7 +15,8 @@ import {
   Users,
   Contact2,
   Wallet,
-  Settings
+  Settings,
+  X
 } from 'lucide-react';
 import { ActiveTab, StoreSettings } from '../types';
 
@@ -25,6 +26,8 @@ interface SidebarProps {
   lowStockCount: number;
   storeSettings?: StoreSettings | null;
   isConnected?: boolean;
+  isMobileOpen?: boolean;
+  onCloseMobile?: () => void;
 }
 
 interface MenuItemConfig {
@@ -55,7 +58,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
   lowStockCount,
   storeSettings,
   isConnected = true,
+  isMobileOpen = false,
+  onCloseMobile,
 }) => {
+  React.useEffect(() => {
+    if (!isMobileOpen || !onCloseMobile) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onCloseMobile();
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isMobileOpen, onCloseMobile]);
+
+  const handleSelectTab = (tab: ActiveTab) => {
+    setActiveTab(tab);
+    onCloseMobile?.();
+  };
   const menuItems: MenuItemConfig[] = [
     {
       id: 'dashboard',
@@ -259,9 +277,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
   ];
 
-  return (
-    <aside className="w-64 h-full shrink-0 bg-slate-950 text-slate-100 border-r border-slate-800/90 flex flex-col justify-between hidden md:flex select-none z-20 overflow-y-auto relative bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-amber-950/20 via-slate-950 to-slate-950">
-      
+  const sidebarBody = (showCloseButton: boolean) => (
+    <>
       {/* Decorative Top Glow Line */}
       <div className="absolute top-0 left-0 right-0 h-[1px] bg-gradient-to-r from-transparent via-amber-500/60 to-transparent pointer-events-none" />
 
@@ -272,22 +289,35 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <div className="relative group p-3.5 rounded-2xl bg-gradient-to-br from-slate-900/95 via-slate-950 to-slate-900/90 border border-amber-500/30 shadow-[0_0_20px_rgba(245,158,11,0.12)] overflow-hidden transition-all duration-300 hover:border-amber-500/60 hover:shadow-[0_0_25px_rgba(245,158,11,0.22)]">
           <div className="absolute -top-10 -right-10 w-24 h-24 bg-amber-500/15 rounded-full blur-2xl pointer-events-none" />
 
-          <div className="relative flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-amber-600 via-amber-500 to-amber-400 text-slate-950 flex items-center justify-center font-bold shadow-[0_0_16px_rgba(245,158,11,0.6)] shrink-0 transition-transform duration-300 group-hover:scale-105">
-              <Building2 className="w-5 h-5 text-slate-950" />
-            </div>
+          <div className="relative flex items-center justify-between gap-2">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-amber-600 via-amber-500 to-amber-400 text-slate-950 flex items-center justify-center font-bold shadow-[0_0_16px_rgba(245,158,11,0.6)] shrink-0 transition-transform duration-300 group-hover:scale-105">
+                <Building2 className="w-5 h-5 text-slate-950" />
+              </div>
 
-            <div className="min-w-0">
-              <h2 className="text-xs font-black text-white tracking-wider truncate drop-shadow-[0_0_10px_rgba(255,255,255,0.25)] uppercase">
-                {storeSettings?.shortName || storeSettings?.storeName || (isConnected ? 'Sistem Toko' : 'Offline')}
-              </h2>
-              <div className="flex items-center gap-1.5 mt-0.5">
-                <span className={`w-1.5 h-1.5 rounded-full ${isConnected ? 'bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.9)]' : 'bg-rose-500'}`} />
-                <p className="text-[10px] text-amber-400/90 font-mono font-medium tracking-tight truncate">
-                  {storeSettings?.sidebarSubtitle || (isConnected ? 'MySQL VPS' : 'Tidak Ada Sambungan Internet')}
-                </p>
+              <div className="min-w-0">
+                <h2 className="text-xs font-black text-white tracking-wider truncate drop-shadow-[0_0_10px_rgba(255,255,255,0.25)] uppercase">
+                  {storeSettings?.shortName || storeSettings?.storeName || (isConnected ? 'Sistem Toko' : 'Offline')}
+                </h2>
+                <div className="flex items-center gap-1.5 mt-0.5">
+                  <span className={`w-1.5 h-1.5 rounded-full ${isConnected ? 'bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.9)]' : 'bg-rose-500'}`} />
+                  <p className="text-[10px] text-amber-400/90 font-mono font-medium tracking-tight truncate">
+                    {storeSettings?.sidebarSubtitle || (isConnected ? 'MySQL VPS' : 'Tidak Ada Sambungan Internet')}
+                  </p>
+                </div>
               </div>
             </div>
+
+            {showCloseButton && onCloseMobile && (
+              <button
+                type="button"
+                onClick={onCloseMobile}
+                aria-label="Tutup menu navigasi"
+                className="p-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 transition-colors shrink-0 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
           </div>
         </div>
 
@@ -305,8 +335,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
             return (
               <button
                 key={item.id}
-                onClick={() => setActiveTab(item.id)}
-                className={`w-full group relative flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-all duration-200 overflow-hidden ${
+                onClick={() => handleSelectTab(item.id)}
+                className={`w-full group relative flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-all duration-200 overflow-hidden cursor-pointer ${
                   isActive
                     ? `${item.activeBorder} ${item.activeGlow} ${item.activeBg} ${item.activeTextColor} font-bold`
                     : `text-slate-300 ${item.hoverBg} border-l-4 border-slate-800/60 ${item.hoverBorder} hover:shadow-[0_0_15px_rgba(255,255,255,0.04)]`
@@ -408,7 +438,35 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         </div>
       </div>
+    </>
+  );
 
-    </aside>
+  return (
+    <>
+      {/* Desktop Stationary Sidebar */}
+      <aside className="w-64 h-full shrink-0 bg-slate-950 text-slate-100 border-r border-slate-800/90 flex-col justify-between hidden md:flex select-none z-20 overflow-y-auto relative bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-amber-950/20 via-slate-950 to-slate-950">
+        {sidebarBody(false)}
+      </aside>
+
+      {/* Mobile Slide-Over Drawer */}
+      <div
+        className={`fixed inset-0 z-50 md:hidden transition-opacity duration-200 ${
+          isMobileOpen ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+        }`}
+        aria-hidden={!isMobileOpen}
+      >
+        <div
+          className="absolute inset-0 bg-slate-950/70 backdrop-blur-xs"
+          onClick={onCloseMobile}
+        />
+        <aside
+          className={`relative w-72 max-w-[85vw] h-full bg-slate-950 text-slate-100 border-r border-slate-800/90 flex flex-col justify-between select-none overflow-y-auto shadow-2xl bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-amber-950/20 via-slate-950 to-slate-950 transition-transform duration-200 ease-out ${
+            isMobileOpen ? 'translate-x-0' : '-translate-x-full'
+          }`}
+        >
+          {sidebarBody(true)}
+        </aside>
+      </div>
+    </>
   );
 };

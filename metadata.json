@@ -1,0 +1,8 @@
+{
+  "name": "App-Toko Bangunan - Error",
+  "description": "Aplikasi Utama Okay, Siap menambah Halaman Login",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
